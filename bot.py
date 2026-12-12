@@ -11,12 +11,16 @@ then exits cleanly so the next scheduled run takes over. Positions live on Alpac
 - Position sizing: max $250 per buy, max 3 open positions, $1,000 virtual portfolio cap
 - 60-minute re-buy cooldown after any sell / stop-out of a symbol
 - Alpaca PAPER trading only (paper=True)
+- Right before exiting, dispatches the next GitHub Actions run of bot.yml via the REST API
 
 Required environment variables: ALPACA_KEY, ALPACA_SECRET, GEMINI_KEY
-Optional: RUN_SECONDS (default 18000 = 5 hours), GEMINI_MODELS (comma-separated model list override)
+For the auto-handoff (set automatically/by the workflow on GitHub Actions): GITHUB_TOKEN, GITHUB_REPOSITORY
+Optional: RUN_SECONDS (default 18000 = 5 hours), GEMINI_MODELS (comma-separated model list override),
+          DISPATCH_REF (branch to dispatch on, default "main")
 Dependencies: pip install alpaca-py google-genai pandas
 """
 
+import json
 import math
 import os
 import re
@@ -25,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -44,6 +49,8 @@ from google.genai import types
 ALPACA_KEY = os.environ.get("ALPACA_KEY")
 ALPACA_SECRET = os.environ.get("ALPACA_SECRET")
 GEMINI_KEY = os.environ.get("GEMINI_KEY")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")            # used only for the next-run dispatch
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY")  # "owner/repo"
 
 if not (ALPACA_KEY and ALPACA_SECRET and GEMINI_KEY):
     sys.exit("Missing ALPACA_KEY, ALPACA_SECRET, or GEMINI_KEY environment variable.")
@@ -86,6 +93,12 @@ MIN_TIME_FOR_NEW_CYCLE = 120   # don't start a new scan cycle with less than thi
 SHUTDOWN_JOIN_TIMEOUT = 120    # on exit, wait up to this long for an in-flight cycle to finish
 CLOSE_RETRY_SUCCESS = 30       # don't re-send a close for 30s after one was accepted
 CLOSE_RETRY_FAILURE = 5        # retry a failed close after 5s
+
+# --- Auto-handoff to the next GitHub Actions run ---
+WORKFLOW_FILE = "bot.yml"                                # workflow file to dispatch
+DISPATCH_REF = os.environ.get("DISPATCH_REF", "main")    # branch to run the workflow on
+DISPATCH_ATTEMPTS = 3                                    # retries for network errors / 5xx only
+MIN_RUNTIME_FOR_ERROR_DISPATCH = 60  # after a crash, only hand off if we ran at least this long (no crash loops)
 
 # Model fallback order. First model that answers wins; 429 (quota) and 404
 # (model unavailable to your key) move on to the next one.
@@ -630,6 +643,62 @@ def safe_run_cycle() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Hand off to the next GitHub Actions run
+# --------------------------------------------------------------------------- #
+def dispatch_next_run() -> bool:
+    """
+    POST to the GitHub REST API to start the next run of bot.yml (workflow_dispatch).
+    The workflow's concurrency rule queues it until this job finishes, so the handoff is seamless.
+    Returns True if GitHub accepted the request.
+    """
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        log("NEXT RUN: GITHUB_TOKEN or GITHUB_REPOSITORY not set; skipping dispatch "
+            "(the hourly cron will start the next run).")
+        return False
+
+    url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+    body = json.dumps({"ref": DISPATCH_REF}).encode("utf-8")
+
+    for attempt in range(1, DISPATCH_ATTEMPTS + 1):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + GITHUB_TOKEN,
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "crypto-paper-bot",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                status = resp.status
+            if status in (200, 201, 204):  # GitHub returns 204 No Content on success
+                log(f"NEXT RUN: dispatched {WORKFLOW_FILE} on '{DISPATCH_REF}' in {GITHUB_REPOSITORY} "
+                    f"(HTTP {status}); it will start as soon as this job finishes.")
+                return True
+            log(f"NEXT RUN: unexpected HTTP {status} from GitHub (attempt {attempt}).")
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            log(f"NEXT RUN: GitHub rejected the dispatch with HTTP {e.code} (attempt {attempt}): {detail}")
+            if e.code < 500:
+                break  # 401/403/404/422 won't fix themselves on retry (check token permissions / ref / path)
+        except Exception as e:
+            log(f"NEXT RUN: dispatch request failed (attempt {attempt}): {e}")
+        if attempt < DISPATCH_ATTEMPTS:
+            time.sleep(3 * attempt)
+
+    log("NEXT RUN: dispatch FAILED; the hourly cron trigger will start the next run instead.")
+    return False
+
+
+# --------------------------------------------------------------------------- #
 # Main: 2-second position watchdog + 15-minute scheduler, for up to MAX_RUNTIME seconds
 # --------------------------------------------------------------------------- #
 def handle_signal(signum, frame) -> None:
@@ -664,77 +733,101 @@ def main() -> None:
         f"stop -{STOP_LOSS_PCT * 100:.1f}%, trail arms +{TRAIL_ACTIVATE_PCT * 100:.1f}% "
         f"with {TRAIL_GAP_PCT * 100:.1f}-pt gap; {COOLDOWN_SECONDS // 60} min re-buy cooldown")
 
-    try:
-        account = trading.get_account()
-        log(f"Connected to Alpaca PAPER account. Equity ${float(account.equity):.2f}, "
-            f"cash ${float(account.cash):.2f}")
-    except Exception as e:
-        log(f"Could not read Alpaca account at startup (will keep retrying in the loop): {e}")
-
-    with trade_lock:
-        seed_cooldowns_from_history()
-
-    next_scan = time.monotonic()  # first scan runs immediately
-    next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
     scan_thread = None
-    consecutive_errors = 0
+    exit_reason = "limit"  # "limit" = ran the full time, "signal" = cancelled/terminated, "error" = crashed
 
-    while True:
-        loop_start = time.monotonic()
-        elapsed = loop_start - start_time
-        if stop_event.is_set():
-            break
-        if elapsed >= MAX_RUNTIME:
-            log(f"Reached the {MAX_RUNTIME}s run limit.")
-            break
-        remaining = MAX_RUNTIME - elapsed
+    try:
+        try:
+            account = trading.get_account()
+            log(f"Connected to Alpaca PAPER account. Equity ${float(account.equity):.2f}, "
+                f"cash ${float(account.cash):.2f}")
+        except Exception as e:
+            log(f"Could not read Alpaca account at startup (will keep retrying in the loop): {e}")
 
+        with trade_lock:
+            seed_cooldowns_from_history()
+
+        next_scan = time.monotonic()  # first scan runs immediately
+        next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+        consecutive_errors = 0
+
+        while True:
+            loop_start = time.monotonic()
+            elapsed = loop_start - start_time
+            if stop_event.is_set():
+                exit_reason = "signal"
+                break
+            if elapsed >= MAX_RUNTIME:
+                log(f"Reached the {MAX_RUNTIME}s run limit.")
+                break
+            remaining = MAX_RUNTIME - elapsed
+
+            try:
+                with trade_lock:
+                    positions = get_positions()
+                    check_stops(positions)
+                consecutive_errors = 0
+
+                if loop_start >= next_heartbeat:
+                    log(f"HEARTBEAT: {len(positions)}/{MAX_OPEN_POSITIONS} position(s): "
+                        f"{describe_positions(positions)} | exposure ${total_exposure(positions):.2f} "
+                        f"/ ${PORTFOLIO_CAP:.0f} | {remaining / 60:.0f} min of runtime left")
+                    next_heartbeat = loop_start + HEARTBEAT_INTERVAL
+
+                if loop_start >= next_scan:
+                    if scan_thread is not None and scan_thread.is_alive():
+                        log("CYCLE: previous cycle still running, skipping this slot.")
+                        next_scan = loop_start + SCAN_INTERVAL
+                    elif remaining < MIN_TIME_FOR_NEW_CYCLE:
+                        log("CYCLE: too close to the run limit; the next job will scan at startup.")
+                        next_scan = float("inf")
+                    else:
+                        scan_thread = threading.Thread(target=safe_run_cycle, name="scan-cycle", daemon=True)
+                        scan_thread.start()
+                        next_scan = loop_start + SCAN_INTERVAL
+
+            except Exception as e:
+                consecutive_errors += 1
+                log(f"WATCHDOG: error checking positions ({consecutive_errors} in a row): {e}")
+
+            if consecutive_errors:
+                delay = min(POSITION_CHECK_INTERVAL * (consecutive_errors + 1), 30)  # back off on API trouble
+            else:
+                delay = max(0.0, POSITION_CHECK_INTERVAL - (time.monotonic() - loop_start))
+            stop_event.wait(delay)  # like sleep, but wakes immediately on SIGTERM/SIGINT
+
+    except Exception:
+        exit_reason = "error"
+        log(f"FATAL: unexpected error in main loop:\n{traceback.format_exc()}")
+        raise  # the finally block below still runs, then the job is marked failed
+
+    finally:
+        # ---- Clean shutdown. Each step is guarded so the hand-off below always gets its turn. ----
+        try:
+            if scan_thread is not None and scan_thread.is_alive():
+                log(f"Waiting up to {SHUTDOWN_JOIN_TIMEOUT}s for the in-flight cycle to finish...")
+                scan_thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT)
+        except Exception as e:
+            log(f"Shutdown: error while waiting for the scan cycle: {e}")
         try:
             with trade_lock:
-                positions = get_positions()
-                check_stops(positions)
-            consecutive_errors = 0
-
-            if loop_start >= next_heartbeat:
-                log(f"HEARTBEAT: {len(positions)}/{MAX_OPEN_POSITIONS} position(s): "
-                    f"{describe_positions(positions)} | exposure ${total_exposure(positions):.2f} "
-                    f"/ ${PORTFOLIO_CAP:.0f} | {remaining / 60:.0f} min of runtime left")
-                next_heartbeat = loop_start + HEARTBEAT_INTERVAL
-
-            if loop_start >= next_scan:
-                if scan_thread is not None and scan_thread.is_alive():
-                    log("CYCLE: previous cycle still running, skipping this slot.")
-                    next_scan = loop_start + SCAN_INTERVAL
-                elif remaining < MIN_TIME_FOR_NEW_CYCLE:
-                    log("CYCLE: too close to the run limit; the next job will scan at startup.")
-                    next_scan = float("inf")
-                else:
-                    scan_thread = threading.Thread(target=safe_run_cycle, name="scan-cycle", daemon=True)
-                    scan_thread.start()
-                    next_scan = loop_start + SCAN_INTERVAL
-
+                final_positions = get_positions()
+            log(f"Exiting ({exit_reason}). Open positions are left in place for the next job: "
+                f"{', '.join(final_positions) or 'none'} "
+                f"(exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f})")
         except Exception as e:
-            consecutive_errors += 1
-            log(f"WATCHDOG: error checking positions ({consecutive_errors} in a row): {e}")
+            log(f"Exiting ({exit_reason}); could not read final positions: {e}")
 
-        if consecutive_errors:
-            delay = min(POSITION_CHECK_INTERVAL * (consecutive_errors + 1), 30)  # back off on API trouble
+        # ---- Hand off: trigger the next workflow run right before exiting ----
+        ran_for = time.monotonic() - start_time
+        if exit_reason == "signal":
+            log("NEXT RUN: not dispatching because this job was cancelled/terminated "
+                "(so cancelling the workflow really stops the bot).")
+        elif exit_reason == "error" and ran_for < MIN_RUNTIME_FOR_ERROR_DISPATCH:
+            log(f"NEXT RUN: not dispatching because the bot crashed after only {ran_for:.0f}s "
+                f"(avoids a crash loop; the hourly cron will retry).")
         else:
-            delay = max(0.0, POSITION_CHECK_INTERVAL - (time.monotonic() - loop_start))
-        stop_event.wait(delay)  # like sleep, but wakes immediately on SIGTERM/SIGINT
-
-    # ---- Clean shutdown: let any in-flight cycle finish, report, and exit 0 ----
-    if scan_thread is not None and scan_thread.is_alive():
-        log(f"Waiting up to {SHUTDOWN_JOIN_TIMEOUT}s for the in-flight cycle to finish...")
-        scan_thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT)
-    try:
-        with trade_lock:
-            final_positions = get_positions()
-        log(f"Exiting cleanly. Open positions are left in place for the next job: "
-            f"{', '.join(final_positions) or 'none'} "
-            f"(exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f})")
-    except Exception as e:
-        log(f"Exiting cleanly (could not read final positions: {e}).")
+            dispatch_next_run()
 
 
 if __name__ == "__main__":
