@@ -1,20 +1,26 @@
 """
-bot.py - Crypto paper trading bot that runs continuously (24/7) on a cloud web host such as Koyeb.
+bot.py - Crypto paper trading bot built for GitHub Actions: runs continuously for up to 5 hours per job,
+then exits cleanly so the next scheduled run takes over. Positions live on Alpaca.
 
-- Background thread: tiny http.server on $PORT (default 8000) answering GET with 200 "OK" for health checks
-- Main thread: every 2 seconds checks Alpaca positions and instantly closes any at -2% / +4%
-- Worker thread: every 15 minutes runs the 8-coin momentum/volume scan, pulls CoinTelegraph RSS
-  headlines, and asks Gemini (ONE call, automatic model fallback) for BUY / SELL / HOLD
-- Risk rules: $1,000 virtual portfolio cap, $100 max per buy, 2% stop-loss, 4% take-profit
+- Main loop: every 2 seconds checks Alpaca positions and manages exits:
+    * hard stop-loss at -1.8%
+    * trailing stop: arms at +1.5% profit, then sells if profit falls 1.2 points below its peak
+- Every 15 minutes (worker thread): 8-coin scan on 15-minute bars with a trend/momentum entry filter
+    (price > 20-period SMA, 14-period RSI between 45 and 68, not up more than 5% in 6h), CoinTelegraph
+    RSS headlines, and ONE Gemini call (automatic model fallback) for BUY / SELL / HOLD
+- Position sizing: max $250 per buy, max 3 open positions, $1,000 virtual portfolio cap
+- 60-minute re-buy cooldown after any sell / stop-out of a symbol
 - Alpaca PAPER trading only (paper=True)
 
 Required environment variables: ALPACA_KEY, ALPACA_SECRET, GEMINI_KEY
-Optional: PORT (default 8000), GEMINI_MODELS (comma-separated model list override)
+Optional: RUN_SECONDS (default 18000 = 5 hours), GEMINI_MODELS (comma-separated model list override)
 Dependencies: pip install alpaca-py google-genai pandas
 """
 
+import math
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -22,14 +28,13 @@ import traceback
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from alpaca.data.historical import CryptoHistoricalDataClient
 from alpaca.data.requests import CryptoBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderSide, TimeInForce
-from alpaca.trading.requests import MarketOrderRequest
+from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest
 from google import genai
 from google.genai import types
 
@@ -48,18 +53,37 @@ PAIRS = [
     "DOGE/USD", "AVAX/USD", "LINK/USD", "ADA/USD",
 ]
 
+# --- Portfolio / sizing ---
 PORTFOLIO_CAP = 1000.0     # virtual total exposure cap (USD)
-MAX_BUY_ORDER = 100.0      # max USD per buy order
-STOP_LOSS_PCT = 0.02       # 2% stop-loss
-TAKE_PROFIT_PCT = 0.04     # 4% take-profit
-TOP_N = 3                  # number of top movers sent to Gemini
-LOOKBACK_HOURS = 6
-RECENT_BARS = 4            # last 4 x 15m bars (1 hour) used for volume surge
+MAX_ORDER_USD = 250.0      # max USD per buy order
+MAX_OPEN_POSITIONS = 3     # at most 3 open positions at once
 MIN_ORDER_NOTIONAL = 1.0   # Alpaca minimum notional for crypto
 
-POSITION_CHECK_INTERVAL = 2    # seconds between stop-loss / take-profit checks
+# --- Exits (fractions of entry price: 0.018 = 1.8%) ---
+STOP_LOSS_PCT = 0.018          # hard initial stop-loss at -1.8%
+TRAIL_ACTIVATE_PCT = 0.015     # trailing stop arms once profit reaches +1.5%
+TRAIL_GAP_PCT = 0.012          # sell if profit falls 1.2 points below its peak (peak +3.5% -> sell at +2.3%)
+COOLDOWN_SECONDS = 3600        # no re-buy of a symbol within 60 minutes of selling it
+EPS = 1e-9                     # float tolerance so exact boundary values (e.g. -1.8%) trigger as intended
+
+# --- Entry filter / scanner ---
+TOP_N = 3                      # number of top-ranked eligible coins sent to Gemini
+SMA_PERIOD = 20                # 20-period SMA on 15-minute bars
+RSI_PERIOD = 14                # 14-period RSI on 15-minute bars
+RSI_MIN = 45.0                 # strong enough momentum...
+RSI_MAX = 68.0                 # ...but not overbought
+MAX_6H_PUMP_PCT = 5.0          # ignore coins already up more than 5% in the last 6 hours
+LOOKBACK_HOURS = 6             # window for % move and volume surge
+INDICATOR_LOOKBACK_HOURS = 12  # bars fetched, so SMA/RSI have enough history to warm up
+RECENT_BARS = 4                # last 4 x 15m bars (1 hour) used for volume surge
+
+# --- Loop timing ---
+POSITION_CHECK_INTERVAL = 2    # seconds between stop-loss / trailing-stop checks
 SCAN_INTERVAL = 900            # seconds between scanner + Gemini cycles (15 minutes)
 HEARTBEAT_INTERVAL = 300       # seconds between "still alive" status logs
+MAX_RUNTIME = int(os.environ.get("RUN_SECONDS", "18000"))  # run for up to 5 hours, then exit cleanly
+MIN_TIME_FOR_NEW_CYCLE = 120   # don't start a new scan cycle with less than this many seconds left
+SHUTDOWN_JOIN_TIMEOUT = 120    # on exit, wait up to this long for an in-flight cycle to finish
 CLOSE_RETRY_SUCCESS = 30       # don't re-send a close for 30s after one was accepted
 CLOSE_RETRY_FAILURE = 5        # retry a failed close after 5s
 
@@ -90,10 +114,17 @@ crypto_data = CryptoHistoricalDataClient(ALPACA_KEY, ALPACA_SECRET)
 gemini = genai.Client(api_key=GEMINI_KEY)
 
 # Serializes all position reads / order submissions between the main thread
-# (stop-loss checks) and the scan worker thread (buys / sells from Gemini).
+# (stop checks) and the scan worker thread (buys / sells from Gemini).
 trade_lock = threading.Lock()
-# {pair: monotonic time before which we won't send another close order}. Guarded by trade_lock.
-close_cooldown = {}
+
+# Everything below is guarded by trade_lock when written.
+close_cooldown = {}   # {pair: monotonic time before which we won't re-send a close order}
+peak_profit = {}      # {pair: highest unrealized profit fraction seen while open} (in memory)
+trail_armed = set()   # pairs whose trailing stop is active
+sell_cooldown = {}    # {pair: unix time of last sell}; blocks re-buying for COOLDOWN_SECONDS
+
+# Set by SIGTERM/SIGINT (e.g. a cancelled workflow) to stop the main loop promptly.
+stop_event = threading.Event()
 
 
 def log(msg: str) -> None:
@@ -111,37 +142,7 @@ def to_pair(symbol: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Health check server (for Koyeb and similar hosts)
-# --------------------------------------------------------------------------- #
-class HealthHandler(BaseHTTPRequestHandler):
-    def _respond(self, send_body: bool) -> None:
-        body = b"OK"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if send_body:
-            self.wfile.write(body)
-
-    def do_GET(self):
-        self._respond(True)
-
-    def do_HEAD(self):
-        self._respond(False)
-
-    def log_message(self, fmt, *args):  # silence per-request logs so health checks don't flood the dashboard
-        pass
-
-
-def start_health_server() -> None:
-    port = int(os.environ.get("PORT", "8000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    threading.Thread(target=server.serve_forever, name="health-server", daemon=True).start()
-    log(f"Health server listening on 0.0.0.0:{port}")
-
-
-# --------------------------------------------------------------------------- #
-# Positions and risk management
+# Positions, exits, and cooldown
 # --------------------------------------------------------------------------- #
 def get_positions() -> dict:
     """Return {pair: position} for held positions within our universe."""
@@ -163,8 +164,43 @@ def total_exposure(positions: dict) -> float:
     return sum(abs(float(p.market_value)) for p in positions.values())
 
 
+def cooldown_remaining(pair: str) -> float:
+    """Seconds left before `pair` may be bought again (0 if free)."""
+    ts = sell_cooldown.get(pair)
+    if ts is None:
+        return 0.0
+    return max(0.0, COOLDOWN_SECONDS - (time.time() - ts))
+
+
+def seed_cooldowns_from_history() -> None:
+    """
+    The in-memory cooldown dict is empty at the start of every job, so rebuild it from Alpaca's
+    recent filled SELL orders. This keeps the 60-minute rule intact across the 5-hour handoff.
+    """
+    try:
+        after = datetime.now(timezone.utc) - timedelta(seconds=COOLDOWN_SECONDS + 300)
+        orders = trading.get_orders(filter=GetOrdersRequest(
+            status=QueryOrderStatus.CLOSED, after=after, limit=500,
+        ))
+        for o in orders:
+            side = str(getattr(o.side, "value", o.side)).lower()
+            if side != "sell" or o.filled_at is None:
+                continue
+            pair = to_pair(str(o.symbol))
+            if pair not in PAIRS:
+                continue
+            ts = o.filled_at.timestamp()
+            if time.time() - ts < COOLDOWN_SECONDS:
+                sell_cooldown[pair] = max(sell_cooldown.get(pair, 0.0), ts)
+        active = [f"{p} ({cooldown_remaining(p) / 60:.0f} min left)" for p in sell_cooldown
+                  if cooldown_remaining(p) > 0]
+        log(f"COOLDOWN: restored from order history: {', '.join(active) or 'none active'}")
+    except Exception as e:
+        log(f"COOLDOWN: could not read recent order history ({e}); starting with an empty cooldown list.")
+
+
 def sell_position(pair: str, pos, reason: str) -> bool:
-    """Market-sell the whole position. Call with trade_lock held."""
+    """Market-sell the whole position and start its re-buy cooldown. Call with trade_lock held."""
     if time.monotonic() < close_cooldown.get(pair, 0):
         return False  # a close was just sent; wait for it to settle
     qty = float(getattr(pos, "qty_available", None) or pos.qty)
@@ -182,7 +218,8 @@ def sell_position(pair: str, pos, reason: str) -> bool:
             )
         )
         close_cooldown[pair] = time.monotonic() + CLOSE_RETRY_SUCCESS
-        log(f"SELL {pair} qty={qty} ({reason}) -> order {order.id}")
+        sell_cooldown[pair] = time.time()  # blocks re-buying this symbol for 60 minutes
+        log(f"SELL {pair} qty={qty} ({reason}) -> order {order.id}. Re-buy cooldown: 60 min.")
         return True
     except Exception as e:
         close_cooldown[pair] = time.monotonic() + CLOSE_RETRY_FAILURE
@@ -210,32 +247,71 @@ def buy_notional(pair: str, notional: float, reason: str) -> bool:
 
 
 def check_stops(positions: dict) -> None:
-    """Close any position at or beyond -2% (stop-loss) or +4% (take-profit). Call with trade_lock held."""
+    """
+    Run every 2 seconds with trade_lock held.
+      1. Hard stop-loss: sell at -1.8% or worse.
+      2. Trailing stop: once profit has reached +1.5%, sell as soon as profit falls 1.2 points
+         below the highest profit seen (peak +3.5% -> sell at +2.3%).
+    """
     now = time.monotonic()
     for pair in [p for p, t in close_cooldown.items() if t < now and p not in positions]:
-        close_cooldown.pop(pair, None)  # position is gone; forget its cooldown
+        close_cooldown.pop(pair, None)  # position is gone; forget its close-retry timer
+    for pair in [p for p in peak_profit if p not in positions]:
+        peak_profit.pop(pair, None)     # position closed; next buy starts a fresh peak
+        trail_armed.discard(pair)
 
     for pair, pos in positions.items():
         pnl = position_pnl_pct(pos)
-        if pnl <= -STOP_LOSS_PCT:
+        peak = max(peak_profit.get(pair, pnl), pnl)
+        peak_profit[pair] = peak
+
+        if peak >= TRAIL_ACTIVATE_PCT - EPS and pair not in trail_armed:
+            trail_armed.add(pair)
+            log(f"TRAIL: {pair} trailing stop ARMED (peak {peak * 100:+.2f}%, "
+                f"sells if profit drops to {(peak - TRAIL_GAP_PCT) * 100:+.2f}% or lower)")
+
+        if pnl <= -STOP_LOSS_PCT + EPS:
             sell_position(pair, pos, f"STOP-LOSS at {pnl * 100:+.2f}%")
-        elif pnl >= TAKE_PROFIT_PCT:
-            sell_position(pair, pos, f"TAKE-PROFIT at {pnl * 100:+.2f}%")
+        elif pair in trail_armed and (peak - pnl) >= TRAIL_GAP_PCT - EPS:
+            sell_position(pair, pos, f"TRAILING-STOP: peak {peak * 100:+.2f}%, now {pnl * 100:+.2f}%")
 
 
 # --------------------------------------------------------------------------- #
-# Market scan
+# Indicators and market scan
 # --------------------------------------------------------------------------- #
+def compute_sma(close, period: int = SMA_PERIOD):
+    if len(close) < period:
+        return None
+    return float(close.iloc[-period:].mean())
+
+
+def compute_rsi(close, period: int = RSI_PERIOD):
+    """Wilder's RSI on closing prices. Returns None if there is not enough data."""
+    delta = close.diff().dropna()
+    if len(delta) < period:
+        return None
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = float(gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().iloc[-1])
+    avg_loss = float(loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().iloc[-1])
+    if math.isnan(avg_gain) or math.isnan(avg_loss):
+        return None
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+
+
 def scan_markets() -> list:
     """
-    Fetch 15-minute bars for the last 6 hours and score each pair by:
-        score = |% move over window| * relative volume surge
-    where relative volume surge = mean volume of the last RECENT_BARS bars
-    divided by the mean volume of the earlier bars.
-    Returns a list of dicts sorted by score, descending.
+    Fetch 15-minute bars (12h, so indicators warm up) and, per pair, compute:
+      - 20-period SMA and 14-period RSI
+      - % move and relative volume surge over the last 6 hours
+      - score = 6h % move * relative volume surge  (directional: rising coins rank highest)
+    A pair PASSES the entry filter only if price > SMA20, 45 <= RSI <= 68, and 6h move <= 5%.
+    Returns all scanned pairs sorted by score, descending, each with a `passes` flag.
     """
     end = datetime.now(timezone.utc)
-    start = end - timedelta(hours=LOOKBACK_HOURS)
+    start = end - timedelta(hours=INDICATOR_LOOKBACK_HOURS)
     request = CryptoBarsRequest(
         symbol_or_symbols=PAIRS,
         timeframe=TimeFrame(15, TimeFrameUnit.Minute),
@@ -243,6 +319,7 @@ def scan_markets() -> list:
         end=end,
     )
     df = crypto_data.get_crypto_bars(request).df
+    window_start = end - timedelta(hours=LOOKBACK_HOURS)
 
     results = []
     for pair in PAIRS:
@@ -251,31 +328,54 @@ def scan_markets() -> list:
         except KeyError:
             log(f"{pair}: no bar data returned, skipping.")
             continue
-        if len(bars) < RECENT_BARS + 2:
-            log(f"{pair}: only {len(bars)} bars, skipping.")
+
+        close = bars["close"].astype(float)
+        sma = compute_sma(close)
+        rsi = compute_rsi(close)
+        recent = bars[bars.index >= window_start]
+        if sma is None or rsi is None or len(recent) < 2:
+            log(f"{pair}: not enough bars for SMA/RSI ({len(bars)} bars), skipping.")
             continue
 
-        first_open = float(bars["open"].iloc[0])
-        last_close = float(bars["close"].iloc[-1])
-        pct_move = (last_close - first_open) / first_open * 100.0
+        price = float(close.iloc[-1])
+        first_open = float(recent["open"].iloc[0])
+        pct_move = (price - first_open) / first_open * 100.0
 
-        recent_vol = float(bars["volume"].iloc[-RECENT_BARS:].mean())
-        base_vol = float(bars["volume"].iloc[:-RECENT_BARS].mean())
-        vol_surge = recent_vol / base_vol if base_vol > 0 else 1.0
+        if len(recent) >= RECENT_BARS + 2:
+            recent_vol = float(recent["volume"].iloc[-RECENT_BARS:].mean())
+            base_vol = float(recent["volume"].iloc[:-RECENT_BARS].mean())
+            vol_surge = recent_vol / base_vol if base_vol > 0 else 1.0
+        else:
+            vol_surge = 1.0
 
-        score = abs(pct_move) * vol_surge
+        reasons = []
+        if price <= sma:
+            reasons.append("below SMA20")
+        if rsi < RSI_MIN:
+            reasons.append(f"RSI<{RSI_MIN:.0f}")
+        if rsi > RSI_MAX:
+            reasons.append(f"RSI>{RSI_MAX:.0f}")
+        if pct_move > MAX_6H_PUMP_PCT:
+            reasons.append(f"already pumped >{MAX_6H_PUMP_PCT:.0f}% in {LOOKBACK_HOURS}h")
+
         results.append({
             "pair": pair,
-            "price": last_close,
+            "price": price,
+            "sma": sma,
+            "rsi": rsi,
             "pct_move": pct_move,
             "vol_surge": vol_surge,
-            "score": score,
+            "score": pct_move * vol_surge,
+            "passes": not reasons,
+            "reject_reason": ", ".join(reasons),
         })
 
     results.sort(key=lambda r: r["score"], reverse=True)
     for r in results:
-        log(f"SCAN {r['pair']}: move {r['pct_move']:+.2f}%, vol surge {r['vol_surge']:.2f}x, "
-            f"score {r['score']:.2f}")
+        verdict = "PASS" if r["passes"] else f"REJECT ({r['reject_reason']})"
+        log(f"SCAN {r['pair']}: price ${r['price']:.6g}, SMA{SMA_PERIOD} ${r['sma']:.6g}, "
+            f"RSI {r['rsi']:.1f}, {LOOKBACK_HOURS}h move {r['pct_move']:+.2f}%, "
+            f"vol {r['vol_surge']:.2f}x, score {r['score']:.2f} -> {verdict}")
     return results
 
 
@@ -338,30 +438,39 @@ def build_prompt(candidates: list, by_pair: dict, positions: dict,
         info = by_pair[pair]
         pos = positions.get(pair)
         if pos is not None:
-            holding = (f"HELD (entry ${float(pos.avg_entry_price):.6g}, "
-                       f"P&L {position_pnl_pct(pos) * 100:+.2f}%)")
+            pnl = position_pnl_pct(pos)
+            peak = peak_profit.get(pair, pnl)
+            holding = (f"HELD (entry ${float(pos.avg_entry_price):.6g}, P&L {pnl * 100:+.2f}%, "
+                       f"peak {peak * 100:+.2f}%)")
         else:
-            holding = "NOT HELD"
+            holding = "NOT HELD (passed entry filter)" if info["passes"] else "NOT HELD"
         coin_lines.append(
-            f"- {pair}: price ${info['price']:.6g}, {LOOKBACK_HOURS}h move {info['pct_move']:+.2f}%, "
+            f"- {pair}: price ${info['price']:.6g}, SMA{SMA_PERIOD} ${info['sma']:.6g}, "
+            f"RSI{RSI_PERIOD} {info['rsi']:.1f}, {LOOKBACK_HOURS}h move {info['pct_move']:+.2f}%, "
             f"volume surge {info['vol_surge']:.2f}x, {holding}"
         )
 
+    open_slots = max(0, MAX_OPEN_POSITIONS - len(positions))
     news_block = "\n".join(f"- {h}" for h in headlines) if headlines else \
         "- (No headlines could be fetched this run; rely on the price/volume data only.)"
 
     return f"""You are a disciplined crypto trading analyst managing a small paper-trading portfolio.
+Strategy: buy only healthy uptrends (price above SMA, RSI 45-68) and avoid chasing exhausted pumps.
 
 Candidate coins (15-minute bar data):
 {chr(10).join(coin_lines)}
 
-Portfolio exposure: ${exposure:.2f} of ${PORTFOLIO_CAP:.0f} cap. Stop-loss (2%) and take-profit (4%) are handled elsewhere.
+Portfolio: ${exposure:.2f} of ${PORTFOLIO_CAP:.0f} cap used, {len(positions)} of {MAX_OPEN_POSITIONS} positions open
+({open_slots} slot(s) free), max ${MAX_ORDER_USD:.0f} per buy. Exits are automatic: a hard stop at -1.8% and a
+trailing stop that arms at +1.5% profit and sells if profit falls 1.2 points below its peak.
+If more coins deserve a BUY than there are free slots, only the strongest will be bought, so be selective.
 
 Latest crypto news headlines (your only news source; do not invent news beyond these):
 {news_block}
 
-For EACH candidate coin, decide BUY, SELL, or HOLD using the price action, volume surge,
-and any relevant headlines above. Only answer SELL for coins marked HELD.
+For EACH candidate coin, decide BUY, SELL, or HOLD using the price action, RSI, volume surge,
+and any relevant headlines above. Prefer HOLD or SELL if a headline suggests serious negative news
+(hack, ban, delisting, lawsuit). Only answer SELL for coins marked HELD.
 
 Respond with EXACTLY one line per candidate coin and nothing else, in this format:
 ACTION: BUY BTC/USD - short reason
@@ -438,38 +547,66 @@ def run_cycle() -> None:
         return
     by_pair = {r["pair"]: r for r in scan}
 
-    candidates = [r["pair"] for r in scan[:TOP_N]]
-    for pair in positions:  # always include currently held positions
-        if pair not in candidates and pair in by_pair:
-            candidates.append(pair)
-    log(f"CYCLE: candidates sent to Gemini: {', '.join(candidates) if candidates else 'none'}")
+    # Entry candidates: coins that passed the trend/RSI/pump filter, not held, not in cooldown.
+    entry_pool = []
+    for r in scan:  # already sorted by score, best first
+        pair = r["pair"]
+        if not r["passes"] or pair in positions:
+            continue
+        wait = cooldown_remaining(pair)
+        if wait > 0:
+            log(f"CYCLE: {pair} passed the filter but is in re-buy cooldown ({wait / 60:.0f} min left).")
+            continue
+        entry_pool.append(pair)
+
+    open_slots = MAX_OPEN_POSITIONS - len(positions)
+    entries = entry_pool[:TOP_N] if open_slots > 0 else []
+    if open_slots <= 0:
+        log(f"CYCLE: {len(positions)}/{MAX_OPEN_POSITIONS} positions open; not looking for new entries.")
+
+    # Held positions always go to Gemini too, so it can recommend a SELL.
+    held = [p for p in positions if p in by_pair]
+    candidates = entries + held
+    log(f"CYCLE: eligible entries: {', '.join(entries) or 'none'}; held: {', '.join(held) or 'none'}")
     if not candidates:
+        log("CYCLE: nothing to ask Gemini about this cycle.")
         return
 
     headlines = fetch_headlines()
     prompt = build_prompt(candidates, by_pair, positions, total_exposure(positions), headlines)
     decisions = ask_gemini_once(prompt, candidates)
 
+    cycle_buys = {}  # {pair: notional} bought this cycle, in case a fill hasn't shown up in positions yet
     for pair in candidates:
         action, reason = decisions[pair]
         log(f"GEMINI {pair}: ACTION: {action} - {reason}")
         ordered = False
 
         with trade_lock:
-            # Re-read positions: the stop-loss loop may have closed something while Gemini was thinking.
+            # Re-read positions: the stop loop may have closed something while Gemini was thinking.
             positions = get_positions()
-            exposure = total_exposure(positions)
             pos = positions.get(pair)
+            open_count = len(set(positions) | set(cycle_buys))
+            exposure = total_exposure(positions) + sum(
+                n for p, n in cycle_buys.items() if p not in positions)
 
             if action == "BUY":
-                remaining_cap = PORTFOLIO_CAP - exposure
-                cash = float(trading.get_account().cash)
-                notional = min(MAX_BUY_ORDER, remaining_cap, cash)
-                if notional < MIN_ORDER_NOTIONAL:
-                    log(f"{pair}: BUY skipped, portfolio cap or cash exhausted "
-                        f"(exposure ${exposure:.2f}/${PORTFOLIO_CAP:.0f}).")
+                wait = cooldown_remaining(pair)
+                if pos is not None or pair in cycle_buys:
+                    log(f"{pair}: BUY skipped, already holding it.")
+                elif wait > 0:
+                    log(f"{pair}: BUY skipped, re-buy cooldown ({wait / 60:.0f} min left).")
+                elif open_count >= MAX_OPEN_POSITIONS:
+                    log(f"{pair}: BUY skipped, already at {MAX_OPEN_POSITIONS} open positions.")
                 else:
-                    ordered = buy_notional(pair, notional, reason)
+                    cash = float(trading.get_account().cash)
+                    notional = min(MAX_ORDER_USD, PORTFOLIO_CAP - exposure, cash)
+                    if notional < MIN_ORDER_NOTIONAL:
+                        log(f"{pair}: BUY skipped, portfolio cap or cash exhausted "
+                            f"(exposure ${exposure:.2f}/${PORTFOLIO_CAP:.0f}).")
+                    elif buy_notional(pair, notional, reason):
+                        cycle_buys[pair] = notional
+                        ordered = True
             elif action == "SELL":
                 if pos is None:
                     log(f"{pair}: SELL ignored, no position held.")
@@ -477,12 +614,12 @@ def run_cycle() -> None:
                     ordered = sell_position(pair, pos, reason)
 
         if ordered:
-            time.sleep(2)  # let the fill register before the next coin's cap check
+            time.sleep(2)  # let the fill register before the next coin's checks
 
     with trade_lock:
         final_positions = get_positions()
     log(f"CYCLE: done. Exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f}, "
-        f"open positions: {', '.join(final_positions) or 'none'}")
+        f"{len(final_positions)}/{MAX_OPEN_POSITIONS} positions: {', '.join(final_positions) or 'none'}")
 
 
 def safe_run_cycle() -> None:
@@ -493,12 +630,39 @@ def safe_run_cycle() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Main: health server + 2-second position watchdog + 15-minute scheduler
+# Main: 2-second position watchdog + 15-minute scheduler, for up to MAX_RUNTIME seconds
 # --------------------------------------------------------------------------- #
+def handle_signal(signum, frame) -> None:
+    log(f"Received signal {signum}; shutting down cleanly.")
+    stop_event.set()
+
+
+def describe_positions(positions: dict) -> str:
+    if not positions:
+        return "none"
+    parts = []
+    for pair, pos in positions.items():
+        pnl = position_pnl_pct(pos)
+        peak = peak_profit.get(pair, pnl)
+        trail = ", trail ON" if pair in trail_armed else ""
+        parts.append(f"{pair} {pnl * 100:+.2f}% (peak {peak * 100:+.2f}%{trail})")
+    return "; ".join(parts)
+
+
 def main() -> None:
-    start_health_server()
-    log("Bot starting (Alpaca PAPER trading).")
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    start_time = time.monotonic()  # recorded at launch; the 5-hour limit is measured from here
+    started_at = datetime.now(timezone.utc)
+    ends_at = started_at + timedelta(seconds=MAX_RUNTIME)
+    log(f"Bot starting (Alpaca PAPER trading). Will run for {MAX_RUNTIME}s "
+        f"({MAX_RUNTIME / 3600:.1f}h) until about {ends_at.strftime('%Y-%m-%d %H:%M:%S')} UTC.")
     log(f"Gemini model order: {', '.join(GEMINI_MODELS)}")
+    log(f"Strategy: entry needs price>SMA{SMA_PERIOD}, RSI{RSI_PERIOD} {RSI_MIN:.0f}-{RSI_MAX:.0f}, "
+        f"6h move<={MAX_6H_PUMP_PCT:.0f}%; max {MAX_OPEN_POSITIONS} positions, ${MAX_ORDER_USD:.0f}/buy; "
+        f"stop -{STOP_LOSS_PCT * 100:.1f}%, trail arms +{TRAIL_ACTIVATE_PCT * 100:.1f}% "
+        f"with {TRAIL_GAP_PCT * 100:.1f}-pt gap; {COOLDOWN_SECONDS // 60} min re-buy cooldown")
 
     try:
         account = trading.get_account()
@@ -507,6 +671,9 @@ def main() -> None:
     except Exception as e:
         log(f"Could not read Alpaca account at startup (will keep retrying in the loop): {e}")
 
+    with trade_lock:
+        seed_cooldowns_from_history()
+
     next_scan = time.monotonic()  # first scan runs immediately
     next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
     scan_thread = None
@@ -514,6 +681,14 @@ def main() -> None:
 
     while True:
         loop_start = time.monotonic()
+        elapsed = loop_start - start_time
+        if stop_event.is_set():
+            break
+        if elapsed >= MAX_RUNTIME:
+            log(f"Reached the {MAX_RUNTIME}s run limit.")
+            break
+        remaining = MAX_RUNTIME - elapsed
+
         try:
             with trade_lock:
                 positions = get_positions()
@@ -521,27 +696,45 @@ def main() -> None:
             consecutive_errors = 0
 
             if loop_start >= next_heartbeat:
-                log(f"HEARTBEAT: {len(positions)} open position(s) "
-                    f"[{', '.join(positions) or 'none'}], exposure ${total_exposure(positions):.2f} "
-                    f"/ ${PORTFOLIO_CAP:.0f}")
+                log(f"HEARTBEAT: {len(positions)}/{MAX_OPEN_POSITIONS} position(s): "
+                    f"{describe_positions(positions)} | exposure ${total_exposure(positions):.2f} "
+                    f"/ ${PORTFOLIO_CAP:.0f} | {remaining / 60:.0f} min of runtime left")
                 next_heartbeat = loop_start + HEARTBEAT_INTERVAL
 
             if loop_start >= next_scan:
                 if scan_thread is not None and scan_thread.is_alive():
                     log("CYCLE: previous cycle still running, skipping this slot.")
+                    next_scan = loop_start + SCAN_INTERVAL
+                elif remaining < MIN_TIME_FOR_NEW_CYCLE:
+                    log("CYCLE: too close to the run limit; the next job will scan at startup.")
+                    next_scan = float("inf")
                 else:
                     scan_thread = threading.Thread(target=safe_run_cycle, name="scan-cycle", daemon=True)
                     scan_thread.start()
-                next_scan = loop_start + SCAN_INTERVAL
+                    next_scan = loop_start + SCAN_INTERVAL
 
         except Exception as e:
             consecutive_errors += 1
             log(f"WATCHDOG: error checking positions ({consecutive_errors} in a row): {e}")
 
         if consecutive_errors:
-            time.sleep(min(POSITION_CHECK_INTERVAL * (consecutive_errors + 1), 30))  # back off on API trouble
+            delay = min(POSITION_CHECK_INTERVAL * (consecutive_errors + 1), 30)  # back off on API trouble
         else:
-            time.sleep(max(0.0, POSITION_CHECK_INTERVAL - (time.monotonic() - loop_start)))
+            delay = max(0.0, POSITION_CHECK_INTERVAL - (time.monotonic() - loop_start))
+        stop_event.wait(delay)  # like sleep, but wakes immediately on SIGTERM/SIGINT
+
+    # ---- Clean shutdown: let any in-flight cycle finish, report, and exit 0 ----
+    if scan_thread is not None and scan_thread.is_alive():
+        log(f"Waiting up to {SHUTDOWN_JOIN_TIMEOUT}s for the in-flight cycle to finish...")
+        scan_thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT)
+    try:
+        with trade_lock:
+            final_positions = get_positions()
+        log(f"Exiting cleanly. Open positions are left in place for the next job: "
+            f"{', '.join(final_positions) or 'none'} "
+            f"(exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f})")
+    except Exception as e:
+        log(f"Exiting cleanly (could not read final positions: {e}).")
 
 
 if __name__ == "__main__":
