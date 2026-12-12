@@ -2,10 +2,13 @@
 bot.py - Crypto paper trading bot for GitHub Actions.
 
 - Alpaca paper trading via alpaca-py
-- Gemini 2.5 Flash (google-genai) with Google Search grounding for decisions
+- Gemini (google-genai) for decisions, ONE API call per run covering all candidate coins
+- News: latest crypto headlines fetched from public RSS feeds (urllib + xml.etree, no extra packages)
+- Automatic model fallback on quota (429) / model-unavailable (404) errors
 - Risk rules: $1,000 virtual portfolio cap, $100 max per buy, 2% stop-loss, 4% take-profit
 
 Required environment variables: ALPACA_KEY, ALPACA_SECRET, GEMINI_KEY
+Optional: GEMINI_MODELS (comma-separated fallback list, overrides the default order)
 Dependencies: pip install alpaca-py google-genai pandas
 """
 
@@ -13,6 +16,8 @@ import os
 import re
 import sys
 import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 from alpaca.data.historical import CryptoHistoricalDataClient
@@ -47,10 +52,25 @@ TOP_N = 3                  # number of top movers sent to Gemini
 LOOKBACK_HOURS = 6
 RECENT_BARS = 4            # last 4 x 15m bars (1 hour) used for volume surge
 MIN_ORDER_NOTIONAL = 1.0   # Alpaca minimum notional for crypto
-# gemini-2.5-flash is no longer available to new API users; 3.5 Flash-Lite is the
-# suggested replacement and supports Google Search grounding. Override with the
-# optional GEMINI_MODEL env var (e.g. "gemini-3.5-flash") without editing code.
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+# Model fallback order. The first model that answers wins; 429 (quota) and
+# 404 (model unavailable to your key) move on to the next one. The final entry
+# is an extra safety net in case the older models are retired for your key.
+DEFAULT_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash-lite",
+    "gemini-3.5-flash-lite",
+]
+GEMINI_MODELS = [m.strip() for m in os.environ.get("GEMINI_MODELS", "").split(",") if m.strip()] \
+    or DEFAULT_MODELS
+
+# Free public crypto RSS feeds, tried in order until we have enough headlines.
+RSS_FEEDS = [
+    ("CoinTelegraph", "https://cointelegraph.com/rss"),
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+]
+HEADLINE_COUNT = 10
 
 # --------------------------------------------------------------------------- #
 # Clients
@@ -66,6 +86,7 @@ def log(msg: str) -> None:
 
 def to_pair(symbol: str) -> str:
     """Normalize 'BTCUSD' or 'BTC/USD' to 'BTC/USD'."""
+    symbol = symbol.upper()
     if "/" in symbol:
         return symbol
     if symbol.endswith("USD"):
@@ -207,65 +228,144 @@ def scan_markets() -> list:
 
 
 # --------------------------------------------------------------------------- #
-# Gemini decision (Google Search grounding, plain-text output)
+# News headlines from public RSS feeds (stdlib only)
 # --------------------------------------------------------------------------- #
-ACTION_RE = re.compile(r"^\s*\**\s*ACTION:\s*(BUY|SELL|HOLD)\b\s*[-:\u2013\u2014]?\s*(.*)$",
-                       re.IGNORECASE | re.MULTILINE)
-
-
-def ask_gemini(info: dict, pos, exposure: float) -> tuple:
-    """Returns (action, reason). Defaults to HOLD on any failure."""
-    coin = info["pair"].split("/")[0]
-    if pos is not None:
-        holding = (f"We currently HOLD {coin}: entry ${float(pos.avg_entry_price):.6g}, "
-                   f"current P&L {position_pnl_pct(pos) * 100:+.2f}%.")
-    else:
-        holding = f"We do NOT currently hold {coin}."
-
-    prompt = f"""You are a disciplined crypto trading analyst managing a small paper-trading portfolio.
-
-Coin: {info['pair']}
-Latest price: ${info['price']:.6g}
-Price move over last {LOOKBACK_HOURS}h (15-min bars): {info['pct_move']:+.2f}%
-Relative volume surge (last hour vs prior): {info['vol_surge']:.2f}x
-{holding}
-Portfolio exposure: ${exposure:.2f} of ${PORTFOLIO_CAP:.0f} cap.
-Risk rules are handled elsewhere (2% stop-loss, 4% take-profit).
-
-Use Google Search to check the latest news and catalysts for {coin} right now
-(regulation, ETF flows, hacks, listings, upgrades, partnerships, macro events).
-Then decide whether to BUY, SELL, or HOLD. Only answer SELL if we hold the coin.
-
-Respond with EXACTLY one line and nothing else, in this format:
-ACTION: BUY - short reason
-or
-ACTION: SELL - short reason
-or
-ACTION: HOLD - short reason
-Keep the reason under 25 words."""
-
-    config = types.GenerateContentConfig(
-        tools=[types.Tool(google_search=types.GoogleSearch())],
-        temperature=0.2,
-    )
-
-    for attempt in range(1, 4):
+def fetch_headlines(limit: int = HEADLINE_COUNT) -> list:
+    """Fetch the latest crypto headlines. Tries each feed until `limit` are collected."""
+    headlines, seen = [], set()
+    for name, url in RSS_FEEDS:
+        if len(headlines) >= limit:
+            break
         try:
-            response = gemini.models.generate_content(
-                model=GEMINI_MODEL, contents=prompt, config=config
-            )
-            text = (response.text or "").strip()
-            match = ACTION_RE.search(text)
-            if match:
-                action = match.group(1).upper()
-                reason = match.group(2).strip() or "no reason given"
-                return action, reason
-            log(f"{info['pair']}: unparseable Gemini reply (attempt {attempt}): {text[:200]!r}")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (crypto-paper-bot)"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                root = ET.fromstring(resp.read())
+            for item in root.iter("item"):
+                title = (item.findtext("title") or "").strip()
+                if not title or title.lower() in seen:
+                    continue
+                seen.add(title.lower())
+                published = (item.findtext("pubDate") or "").strip()
+                line = f"[{name}] {title[:200]}" + (f" ({published})" if published else "")
+                headlines.append(line)
+                if len(headlines) >= limit:
+                    break
+            log(f"NEWS: fetched headlines from {name} (total so far: {len(headlines)})")
         except Exception as e:
-            log(f"{info['pair']}: Gemini error (attempt {attempt}): {e}")
-        time.sleep(3 * attempt)
+            log(f"NEWS: failed to fetch {name} RSS: {e}")
+    return headlines[:limit]
 
-    return "HOLD", "Gemini unavailable or unparseable; defaulting to HOLD"
+
+# --------------------------------------------------------------------------- #
+# Gemini decision: ONE call for all candidates, with model fallback
+# --------------------------------------------------------------------------- #
+# Line format requested from Gemini: "ACTION: BUY BTC/USD - short reason"
+ACTION_RE = re.compile(
+    r"^\s*[*`_\-\s]*ACTION:\s*(BUY|SELL|HOLD)\s+([A-Z0-9]{2,10}/?USD)\b\s*[-:\u2013\u2014]?\s*(.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def parse_decisions(text: str) -> dict:
+    """Return {pair: (action, reason)} parsed from Gemini's plain-text reply."""
+    decisions = {}
+    for action, pair, reason in ACTION_RE.findall(text or ""):
+        pair = to_pair(pair)
+        if pair not in decisions:  # first answer for a coin wins
+            decisions[pair] = (action.upper(), reason.strip().lstrip("*`-:\u2013\u2014 ").rstrip("*` ") or "no reason given")
+    return decisions
+
+
+def build_prompt(candidates: list, by_pair: dict, positions: dict,
+                 exposure: float, headlines: list) -> str:
+    coin_lines = []
+    for pair in candidates:
+        info = by_pair[pair]
+        pos = positions.get(pair)
+        if pos is not None:
+            holding = (f"HELD (entry ${float(pos.avg_entry_price):.6g}, "
+                       f"P&L {position_pnl_pct(pos) * 100:+.2f}%)")
+        else:
+            holding = "NOT HELD"
+        coin_lines.append(
+            f"- {pair}: price ${info['price']:.6g}, {LOOKBACK_HOURS}h move {info['pct_move']:+.2f}%, "
+            f"volume surge {info['vol_surge']:.2f}x, {holding}"
+        )
+
+    news_block = "\n".join(f"- {h}" for h in headlines) if headlines else \
+        "- (No headlines could be fetched this run; rely on the price/volume data only.)"
+
+    return f"""You are a disciplined crypto trading analyst managing a small paper-trading portfolio.
+
+Candidate coins (15-minute bar data):
+{chr(10).join(coin_lines)}
+
+Portfolio exposure: ${exposure:.2f} of ${PORTFOLIO_CAP:.0f} cap. Stop-loss (2%) and take-profit (4%) are handled elsewhere.
+
+Latest crypto news headlines (your only news source; do not invent news beyond these):
+{news_block}
+
+For EACH candidate coin, decide BUY, SELL, or HOLD using the price action, volume surge,
+and any relevant headlines above. Only answer SELL for coins marked HELD.
+
+Respond with EXACTLY one line per candidate coin and nothing else, in this format:
+ACTION: BUY BTC/USD - short reason
+ACTION: SELL ETH/USD - short reason
+ACTION: HOLD SOL/USD - short reason
+Use the exact coin symbols listed above. Keep each reason under 25 words."""
+
+
+def is_fallback_error(msg: str) -> bool:
+    """Errors where trying a different model can help: quota (429) or model unavailable (404)."""
+    m = msg.upper()
+    return any(k in m for k in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "QUOTA"))
+
+
+def is_transient_error(msg: str) -> bool:
+    m = msg.upper()
+    return any(k in m for k in ("500", "503", "UNAVAILABLE", "DEADLINE", "TIMEOUT", "OVERLOADED"))
+
+
+def ask_gemini_once(prompt: str, expected: list) -> dict:
+    """
+    Make a single logical Gemini request, walking down GEMINI_MODELS on 429/404.
+    Returns {pair: (action, reason)}; coins Gemini did not answer default to HOLD.
+    """
+    config = types.GenerateContentConfig(temperature=0.2)  # no search tool: plain text only
+    decisions = {}
+
+    for model in GEMINI_MODELS:
+        for attempt in (1, 2):
+            try:
+                log(f"GEMINI: requesting decisions from {model} (attempt {attempt})")
+                response = gemini.models.generate_content(
+                    model=model, contents=prompt, config=config
+                )
+                text = (response.text or "").strip()
+                decisions = parse_decisions(text)
+                if decisions:
+                    log(f"GEMINI: {model} answered for {len(decisions)} coin(s).")
+                    break
+                log(f"GEMINI: {model} reply unparseable: {text[:200]!r}")
+                break  # try the next model rather than burning quota on the same one
+            except Exception as e:
+                msg = str(e)
+                log(f"GEMINI: {model} error: {msg[:300]}")
+                if is_fallback_error(msg):
+                    log(f"GEMINI: {model} unavailable/out of quota, falling back to next model.")
+                    break
+                if is_transient_error(msg) and attempt == 1:
+                    time.sleep(5)
+                    continue
+                break
+        if decisions:
+            break
+    else:
+        log("GEMINI: all models failed; defaulting every coin to HOLD.")
+
+    for pair in expected:
+        decisions.setdefault(pair, ("HOLD", "no decision returned; defaulting to HOLD"))
+    return decisions
 
 
 # --------------------------------------------------------------------------- #
@@ -283,7 +383,7 @@ def main() -> None:
         time.sleep(2)  # let fills settle before re-reading positions
         positions = get_positions()
 
-    # 2) Scan the market and pick the top movers.
+    # 2) Scan the market and pick the top movers (+ held positions).
     scan = scan_markets()
     if not scan:
         log("No market data available. Exiting.")
@@ -296,13 +396,22 @@ def main() -> None:
             candidates.append(pair)
     candidates = [p for p in candidates if p not in sold_now]
     log(f"Candidates sent to Gemini: {', '.join(candidates) if candidates else 'none'}")
+    if not candidates:
+        log("No candidates this run. Exiting.")
+        return
 
-    # 3) Ask Gemini about each candidate and act on the decision.
+    # 3) Fetch live headlines and make ONE Gemini call for all candidates.
+    headlines = fetch_headlines()
+    prompt = build_prompt(candidates, by_pair, positions, total_exposure(positions), headlines)
+    decisions = ask_gemini_once(prompt, candidates)
+
+    # 4) Act on each decision.
     for pair in candidates:
+        action, reason = decisions[pair]
+        log(f"GEMINI {pair}: ACTION: {action} - {reason}")
+
         exposure = total_exposure(positions)
         pos = positions.get(pair)
-        action, reason = ask_gemini(by_pair[pair], pos, exposure)
-        log(f"GEMINI {pair}: ACTION: {action} - {reason}")
 
         if action == "BUY":
             remaining_cap = PORTFOLIO_CAP - exposure
@@ -325,8 +434,6 @@ def main() -> None:
                 positions = get_positions()
 
         # HOLD: nothing to do.
-
-        time.sleep(1)  # be gentle with API rate limits
 
     final_positions = get_positions()
     log(f"Done. Exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f}, "
