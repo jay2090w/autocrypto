@@ -2,7 +2,7 @@ name: 24/7 AI Crypto Trader
 
 on:
   schedule:
-    - cron: '*/8 * * * *'
+    - cron: '0 */5 * * *'
   workflow_dispatch:
 
 jobs:
