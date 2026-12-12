@@ -1,14 +1,13 @@
-# Save as .github/workflows/bot.yml in your repo (next to bot.py in the repo root).
 name: Crypto Paper Bot
 
 on:
   schedule:
-    - cron: "0 * * * *"   # hourly trigger; the concurrency rule below turns this into back-to-back 5h runs
-  workflow_dispatch:       # lets you start it manually from the Actions tab
+    - cron: "23,53 * * * *"   # backup safety net in case a run ever crashes
+  workflow_dispatch:
 
-# Only one run at a time. A new trigger WAITS for the running job to finish
-# (cancel-in-progress: false) and then starts immediately, so one 5-hour job
-# hands off straight to the next with almost no gap.
+permissions:
+  actions: write
+
 concurrency:
   group: crypto-bot
   cancel-in-progress: false
@@ -16,7 +15,7 @@ concurrency:
 jobs:
   trade:
     runs-on: ubuntu-latest
-    timeout-minutes: 330   # bot exits itself after 5h (18000s); this is only a safety net
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
 
@@ -32,4 +31,6 @@ jobs:
           ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
           ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: python -u bot.py
