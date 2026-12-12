@@ -1,24 +1,28 @@
 """
-bot.py - Crypto paper trading bot for GitHub Actions.
+bot.py - Crypto paper trading bot that runs continuously (24/7) on a cloud web host such as Koyeb.
 
-- Alpaca paper trading via alpaca-py
-- Gemini (google-genai) for decisions, ONE API call per run covering all candidate coins
-- News: latest crypto headlines fetched from public RSS feeds (urllib + xml.etree, no extra packages)
-- Automatic model fallback on quota (429) / model-unavailable (404) errors
+- Background thread: tiny http.server on $PORT (default 8000) answering GET with 200 "OK" for health checks
+- Main thread: every 2 seconds checks Alpaca positions and instantly closes any at -2% / +4%
+- Worker thread: every 15 minutes runs the 8-coin momentum/volume scan, pulls CoinTelegraph RSS
+  headlines, and asks Gemini (ONE call, automatic model fallback) for BUY / SELL / HOLD
 - Risk rules: $1,000 virtual portfolio cap, $100 max per buy, 2% stop-loss, 4% take-profit
+- Alpaca PAPER trading only (paper=True)
 
 Required environment variables: ALPACA_KEY, ALPACA_SECRET, GEMINI_KEY
-Optional: GEMINI_MODELS (comma-separated fallback list, overrides the default order)
+Optional: PORT (default 8000), GEMINI_MODELS (comma-separated model list override)
 Dependencies: pip install alpaca-py google-genai pandas
 """
 
 import os
 import re
 import sys
+import threading
 import time
+import traceback
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from alpaca.data.historical import CryptoHistoricalDataClient
 from alpaca.data.requests import CryptoBarsRequest
@@ -53,10 +57,14 @@ LOOKBACK_HOURS = 6
 RECENT_BARS = 4            # last 4 x 15m bars (1 hour) used for volume surge
 MIN_ORDER_NOTIONAL = 1.0   # Alpaca minimum notional for crypto
 
-# Model fallback order. The first model that answers wins; 429 (quota) and
-# 404 (model unavailable to your key) move on to the next one. The current
-# model goes first so a normal run needs no failed requests; the older 2.x
-# models are kept only as fallbacks in case 3.5 Flash-Lite is out of quota.
+POSITION_CHECK_INTERVAL = 2    # seconds between stop-loss / take-profit checks
+SCAN_INTERVAL = 900            # seconds between scanner + Gemini cycles (15 minutes)
+HEARTBEAT_INTERVAL = 300       # seconds between "still alive" status logs
+CLOSE_RETRY_SUCCESS = 30       # don't re-send a close for 30s after one was accepted
+CLOSE_RETRY_FAILURE = 5        # retry a failed close after 5s
+
+# Model fallback order. First model that answers wins; 429 (quota) and 404
+# (model unavailable to your key) move on to the next one.
 DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
@@ -66,7 +74,8 @@ DEFAULT_MODELS = [
 GEMINI_MODELS = [m.strip() for m in os.environ.get("GEMINI_MODELS", "").split(",") if m.strip()] \
     or DEFAULT_MODELS
 
-# Free public crypto RSS feeds, tried in order until we have enough headlines.
+# Free public crypto RSS feeds. CoinTelegraph is first; CoinDesk only fills in
+# if CoinTelegraph fails or returns fewer than HEADLINE_COUNT headlines.
 RSS_FEEDS = [
     ("CoinTelegraph", "https://cointelegraph.com/rss"),
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
@@ -74,11 +83,17 @@ RSS_FEEDS = [
 HEADLINE_COUNT = 10
 
 # --------------------------------------------------------------------------- #
-# Clients
+# Clients and shared state
 # --------------------------------------------------------------------------- #
 trading = TradingClient(ALPACA_KEY, ALPACA_SECRET, paper=True)
 crypto_data = CryptoHistoricalDataClient(ALPACA_KEY, ALPACA_SECRET)
 gemini = genai.Client(api_key=GEMINI_KEY)
+
+# Serializes all position reads / order submissions between the main thread
+# (stop-loss checks) and the scan worker thread (buys / sells from Gemini).
+trade_lock = threading.Lock()
+# {pair: monotonic time before which we won't send another close order}. Guarded by trade_lock.
+close_cooldown = {}
 
 
 def log(msg: str) -> None:
@@ -93,6 +108,36 @@ def to_pair(symbol: str) -> str:
     if symbol.endswith("USD"):
         return f"{symbol[:-3]}/USD"
     return symbol
+
+
+# --------------------------------------------------------------------------- #
+# Health check server (for Koyeb and similar hosts)
+# --------------------------------------------------------------------------- #
+class HealthHandler(BaseHTTPRequestHandler):
+    def _respond(self, send_body: bool) -> None:
+        body = b"OK"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._respond(True)
+
+    def do_HEAD(self):
+        self._respond(False)
+
+    def log_message(self, fmt, *args):  # silence per-request logs so health checks don't flood the dashboard
+        pass
+
+
+def start_health_server() -> None:
+    port = int(os.environ.get("PORT", "8000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, name="health-server", daemon=True).start()
+    log(f"Health server listening on 0.0.0.0:{port}")
 
 
 # --------------------------------------------------------------------------- #
@@ -119,9 +164,13 @@ def total_exposure(positions: dict) -> float:
 
 
 def sell_position(pair: str, pos, reason: str) -> bool:
+    """Market-sell the whole position. Call with trade_lock held."""
+    if time.monotonic() < close_cooldown.get(pair, 0):
+        return False  # a close was just sent; wait for it to settle
     qty = float(getattr(pos, "qty_available", None) or pos.qty)
     if qty <= 0:
-        log(f"{pair}: nothing available to sell.")
+        close_cooldown[pair] = time.monotonic() + CLOSE_RETRY_FAILURE
+        log(f"{pair}: nothing available to sell (a close order may already be working).")
         return False
     try:
         order = trading.submit_order(
@@ -132,14 +181,17 @@ def sell_position(pair: str, pos, reason: str) -> bool:
                 time_in_force=TimeInForce.GTC,
             )
         )
+        close_cooldown[pair] = time.monotonic() + CLOSE_RETRY_SUCCESS
         log(f"SELL {pair} qty={qty} ({reason}) -> order {order.id}")
         return True
     except Exception as e:
+        close_cooldown[pair] = time.monotonic() + CLOSE_RETRY_FAILURE
         log(f"SELL failed for {pair}: {e}")
         return False
 
 
 def buy_notional(pair: str, notional: float, reason: str) -> bool:
+    """Market-buy a dollar amount. Call with trade_lock held."""
     notional = round(notional, 2)
     try:
         order = trading.submit_order(
@@ -157,19 +209,18 @@ def buy_notional(pair: str, notional: float, reason: str) -> bool:
         return False
 
 
-def enforce_stops(positions: dict) -> set:
-    """Sell any position hitting stop-loss or take-profit. Returns pairs sold."""
-    sold = set()
+def check_stops(positions: dict) -> None:
+    """Close any position at or beyond -2% (stop-loss) or +4% (take-profit). Call with trade_lock held."""
+    now = time.monotonic()
+    for pair in [p for p, t in close_cooldown.items() if t < now and p not in positions]:
+        close_cooldown.pop(pair, None)  # position is gone; forget its cooldown
+
     for pair, pos in positions.items():
         pnl = position_pnl_pct(pos)
-        log(f"{pair}: holding, P&L {pnl * 100:+.2f}%")
         if pnl <= -STOP_LOSS_PCT:
-            if sell_position(pair, pos, f"stop-loss at {pnl * 100:+.2f}%"):
-                sold.add(pair)
+            sell_position(pair, pos, f"STOP-LOSS at {pnl * 100:+.2f}%")
         elif pnl >= TAKE_PROFIT_PCT:
-            if sell_position(pair, pos, f"take-profit at {pnl * 100:+.2f}%"):
-                sold.add(pair)
-    return sold
+            sell_position(pair, pos, f"TAKE-PROFIT at {pnl * 100:+.2f}%")
 
 
 # --------------------------------------------------------------------------- #
@@ -273,7 +324,10 @@ def parse_decisions(text: str) -> dict:
     for action, pair, reason in ACTION_RE.findall(text or ""):
         pair = to_pair(pair)
         if pair not in decisions:  # first answer for a coin wins
-            decisions[pair] = (action.upper(), reason.strip().lstrip("*`-:\u2013\u2014 ").rstrip("*` ") or "no reason given")
+            decisions[pair] = (
+                action.upper(),
+                reason.strip().lstrip("*`-:\u2013\u2014 ").rstrip("*` ") or "no reason given",
+            )
     return decisions
 
 
@@ -370,24 +424,17 @@ def ask_gemini_once(prompt: str, expected: list) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Main
+# 15-minute decision cycle (runs in a worker thread so stop checks never pause)
 # --------------------------------------------------------------------------- #
-def main() -> None:
-    account = trading.get_account()
-    log(f"Connected to Alpaca PAPER account. Equity ${float(account.equity):.2f}, "
-        f"cash ${float(account.cash):.2f}")
+def run_cycle() -> None:
+    log("CYCLE: starting 15-minute scan + Gemini decision cycle")
 
-    # 1) Enforce stop-loss / take-profit on existing positions first.
-    positions = get_positions()
-    sold_now = enforce_stops(positions)
-    if sold_now:
-        time.sleep(2)  # let fills settle before re-reading positions
+    with trade_lock:
         positions = get_positions()
 
-    # 2) Scan the market and pick the top movers (+ held positions).
     scan = scan_markets()
     if not scan:
-        log("No market data available. Exiting.")
+        log("CYCLE: no market data available, skipping.")
         return
     by_pair = {r["pair"]: r for r in scan}
 
@@ -395,50 +442,106 @@ def main() -> None:
     for pair in positions:  # always include currently held positions
         if pair not in candidates and pair in by_pair:
             candidates.append(pair)
-    candidates = [p for p in candidates if p not in sold_now]
-    log(f"Candidates sent to Gemini: {', '.join(candidates) if candidates else 'none'}")
+    log(f"CYCLE: candidates sent to Gemini: {', '.join(candidates) if candidates else 'none'}")
     if not candidates:
-        log("No candidates this run. Exiting.")
         return
 
-    # 3) Fetch live headlines and make ONE Gemini call for all candidates.
     headlines = fetch_headlines()
     prompt = build_prompt(candidates, by_pair, positions, total_exposure(positions), headlines)
     decisions = ask_gemini_once(prompt, candidates)
 
-    # 4) Act on each decision.
     for pair in candidates:
         action, reason = decisions[pair]
         log(f"GEMINI {pair}: ACTION: {action} - {reason}")
+        ordered = False
 
-        exposure = total_exposure(positions)
-        pos = positions.get(pair)
+        with trade_lock:
+            # Re-read positions: the stop-loss loop may have closed something while Gemini was thinking.
+            positions = get_positions()
+            exposure = total_exposure(positions)
+            pos = positions.get(pair)
 
-        if action == "BUY":
-            remaining_cap = PORTFOLIO_CAP - exposure
-            cash = float(trading.get_account().cash)
-            notional = min(MAX_BUY_ORDER, remaining_cap, cash)
-            if notional < MIN_ORDER_NOTIONAL:
-                log(f"{pair}: BUY skipped, portfolio cap or cash exhausted "
-                    f"(exposure ${exposure:.2f}/${PORTFOLIO_CAP:.0f}).")
-                continue
-            if buy_notional(pair, notional, reason):
-                time.sleep(2)
-                positions = get_positions()
+            if action == "BUY":
+                remaining_cap = PORTFOLIO_CAP - exposure
+                cash = float(trading.get_account().cash)
+                notional = min(MAX_BUY_ORDER, remaining_cap, cash)
+                if notional < MIN_ORDER_NOTIONAL:
+                    log(f"{pair}: BUY skipped, portfolio cap or cash exhausted "
+                        f"(exposure ${exposure:.2f}/${PORTFOLIO_CAP:.0f}).")
+                else:
+                    ordered = buy_notional(pair, notional, reason)
+            elif action == "SELL":
+                if pos is None:
+                    log(f"{pair}: SELL ignored, no position held.")
+                else:
+                    ordered = sell_position(pair, pos, reason)
 
-        elif action == "SELL":
-            if pos is None:
-                log(f"{pair}: SELL ignored, no position held.")
-                continue
-            if sell_position(pair, pos, reason):
-                time.sleep(2)
-                positions = get_positions()
+        if ordered:
+            time.sleep(2)  # let the fill register before the next coin's cap check
 
-        # HOLD: nothing to do.
-
-    final_positions = get_positions()
-    log(f"Done. Exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f}, "
+    with trade_lock:
+        final_positions = get_positions()
+    log(f"CYCLE: done. Exposure ${total_exposure(final_positions):.2f} / ${PORTFOLIO_CAP:.0f}, "
         f"open positions: {', '.join(final_positions) or 'none'}")
+
+
+def safe_run_cycle() -> None:
+    try:
+        run_cycle()
+    except Exception as e:
+        log(f"CYCLE: unexpected error: {e}\n{traceback.format_exc()}")
+
+
+# --------------------------------------------------------------------------- #
+# Main: health server + 2-second position watchdog + 15-minute scheduler
+# --------------------------------------------------------------------------- #
+def main() -> None:
+    start_health_server()
+    log("Bot starting (Alpaca PAPER trading).")
+    log(f"Gemini model order: {', '.join(GEMINI_MODELS)}")
+
+    try:
+        account = trading.get_account()
+        log(f"Connected to Alpaca PAPER account. Equity ${float(account.equity):.2f}, "
+            f"cash ${float(account.cash):.2f}")
+    except Exception as e:
+        log(f"Could not read Alpaca account at startup (will keep retrying in the loop): {e}")
+
+    next_scan = time.monotonic()  # first scan runs immediately
+    next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+    scan_thread = None
+    consecutive_errors = 0
+
+    while True:
+        loop_start = time.monotonic()
+        try:
+            with trade_lock:
+                positions = get_positions()
+                check_stops(positions)
+            consecutive_errors = 0
+
+            if loop_start >= next_heartbeat:
+                log(f"HEARTBEAT: {len(positions)} open position(s) "
+                    f"[{', '.join(positions) or 'none'}], exposure ${total_exposure(positions):.2f} "
+                    f"/ ${PORTFOLIO_CAP:.0f}")
+                next_heartbeat = loop_start + HEARTBEAT_INTERVAL
+
+            if loop_start >= next_scan:
+                if scan_thread is not None and scan_thread.is_alive():
+                    log("CYCLE: previous cycle still running, skipping this slot.")
+                else:
+                    scan_thread = threading.Thread(target=safe_run_cycle, name="scan-cycle", daemon=True)
+                    scan_thread.start()
+                next_scan = loop_start + SCAN_INTERVAL
+
+        except Exception as e:
+            consecutive_errors += 1
+            log(f"WATCHDOG: error checking positions ({consecutive_errors} in a row): {e}")
+
+        if consecutive_errors:
+            time.sleep(min(POSITION_CHECK_INTERVAL * (consecutive_errors + 1), 30))  # back off on API trouble
+        else:
+            time.sleep(max(0.0, POSITION_CHECK_INTERVAL - (time.monotonic() - loop_start)))
 
 
 if __name__ == "__main__":
