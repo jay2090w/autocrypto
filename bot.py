@@ -54,13 +54,14 @@ RECENT_BARS = 4            # last 4 x 15m bars (1 hour) used for volume surge
 MIN_ORDER_NOTIONAL = 1.0   # Alpaca minimum notional for crypto
 
 # Model fallback order. The first model that answers wins; 429 (quota) and
-# 404 (model unavailable to your key) move on to the next one. The final entry
-# is an extra safety net in case the older models are retired for your key.
+# 404 (model unavailable to your key) move on to the next one. The current
+# model goes first so a normal run needs no failed requests; the older 2.x
+# models are kept only as fallbacks in case 3.5 Flash-Lite is out of quota.
 DEFAULT_MODELS = [
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash-lite",
-    "gemini-3.5-flash-lite",
 ]
 GEMINI_MODELS = [m.strip() for m in os.environ.get("GEMINI_MODELS", "").split(",") if m.strip()] \
     or DEFAULT_MODELS
