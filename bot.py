@@ -47,7 +47,10 @@ TOP_N = 3                  # number of top movers sent to Gemini
 LOOKBACK_HOURS = 6
 RECENT_BARS = 4            # last 4 x 15m bars (1 hour) used for volume surge
 MIN_ORDER_NOTIONAL = 1.0   # Alpaca minimum notional for crypto
-GEMINI_MODEL = "gemini-2.5-flash"
+# gemini-2.5-flash is no longer available to new API users; 3.5 Flash-Lite is the
+# suggested replacement and supports Google Search grounding. Override with the
+# optional GEMINI_MODEL env var (e.g. "gemini-3.5-flash") without editing code.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # --------------------------------------------------------------------------- #
 # Clients
